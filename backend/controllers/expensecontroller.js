@@ -49,11 +49,38 @@ const writeLocalData = (filePath, data) => {
 
 // --- Transaction Controllers ---
 
+// Helper to build per-user Redis cache key
+const getExpensesCacheKey = (req) => {
+    const userId = (req.user && req.user.id) ? req.user.id : "guest_user_id";
+    return `expenses:${userId}`;
+};
+
 // Get all transactions
 const getExpenses = async (req, res) => {
+    const startTime = performance.now();
     try {
         if (getIsConnected()) {
             const { type, category, search, startDate, endDate } = req.query;
+            const hasFilters = Boolean(type || category || search || startDate || endDate);
+            const cacheKey = getExpensesCacheKey(req);
+
+            // Look-aside Redis cache for unfiltered dashboard/ledger reads
+            if (!hasFilters) {
+                const cachedExpenses = await getCachedData(cacheKey);
+                if (cachedExpenses) {
+                    const latencyMs = Number((performance.now() - startTime).toFixed(2));
+                    console.log(`⚡ [Redis Cache HIT] GET /api/expenses -> ${latencyMs}ms`);
+                    res.set("X-Cache", "HIT");
+                    return res.status(200).json({
+                        success: true,
+                        cached: true,
+                        latencyMs,
+                        count: cachedExpenses.length,
+                        data: cachedExpenses
+                    });
+                }
+            }
+
             let query = {};
             if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
                 query.user = req.user.id;
@@ -69,8 +96,16 @@ const getExpenses = async (req, res) => {
             }
 
             const expenses = await Expense.find(query).sort({ date: -1 });
+            if (!hasFilters) {
+                await setCachedData(cacheKey, expenses, 300);
+            }
+            const latencyMs = Number((performance.now() - startTime).toFixed(2));
+            console.log(`🍃 [MongoDB Query] GET /api/expenses -> ${latencyMs}ms`);
+            res.set("X-Cache", "MISS");
             res.status(200).json({
                 success: true,
+                cached: false,
+                latencyMs,
                 count: expenses.length,
                 data: expenses
             });
@@ -144,6 +179,7 @@ const addExpense = async (req, res) => {
                 newExpenseData.user = req.user.id;
             }
             const expense = await Expense.create(newExpenseData);
+            await deleteCachedData(getExpensesCacheKey(req));
             res.status(201).json({
                 success: true,
                 data: expense
@@ -193,6 +229,7 @@ const deleteExpense = async (req, res) => {
             }
 
             await expense.deleteOne();
+            await deleteCachedData(getExpensesCacheKey(req));
             res.status(200).json({
                 success: true,
                 data: {}
@@ -243,6 +280,7 @@ const updateExpense = async (req, res) => {
                 new: true,
                 runValidators: true
             });
+            await deleteCachedData(getExpensesCacheKey(req));
 
             res.status(200).json({
                 success: true,
@@ -429,6 +467,8 @@ const resetDatabase = async (req, res) => {
             await Budget.deleteMany({});
             await Subscription.deleteMany({});
             await Goal.deleteMany({});
+            await deleteCachedData(getExpensesCacheKey(req));
+            await deleteCachedData("expenses:guest_user_id");
         } else {
             writeLocalData(EXPENSES_FILE, []);
             writeLocalData(BUDGETS_FILE, []);

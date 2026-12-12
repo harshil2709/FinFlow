@@ -2,6 +2,9 @@ const { GoogleGenAI } = require('@google/genai');
 const multer = require('multer');
 const upload = multer({ storage: multer.memoryStorage() });
 
+// Latest stable Gemini Flash model (configurable via environment variable)
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+
 // Categories reference
 const EXPENSE_CATEGORIES = ['Food', 'Rent', 'Utilities', 'Entertainment', 'Travel', 'Shopping', 'Medical', 'Education', 'Other'];
 const INCOME_CATEGORIES = ['Salary', 'Freelance', 'Investment', 'Gift', 'Other'];
@@ -65,7 +68,7 @@ const parsePromptToExpense = async (req, res) => {
       try {
         const ai = new GoogleGenAI({ apiKey });
         const response = await ai.models.generateContent({
-          model: 'gemini-1.5-flash',
+          model: GEMINI_MODEL,
           contents: `Extract financial transaction data from this text: "${prompt}". Return valid JSON matching schema: { "title": string, "amount": number, "type": "expense" | "income", "category": string }. Categories allowed for expense: [Food, Rent, Utilities, Entertainment, Travel, Shopping, Medical, Education, Other]. Categories allowed for income: [Salary, Freelance, Investment, Gift, Other].`,
           config: { responseMimeType: 'application/json' }
         });
@@ -117,7 +120,7 @@ const getAiAdvisorChat = async (req, res) => {
         const systemPrompt = `You are FinFlow AI, an expert financial coach. Context: Net Balance: ${summaryStats?.balance || 0}, Total Income: ${summaryStats?.income || 0}, Total Expenses: ${summaryStats?.expenses || 0}. User Question: "${query}". Provide 3 short, actionable, friendly bullet points advising the user.`;
 
         const response = await ai.models.generateContent({
-          model: 'gemini-1.5-flash',
+          model: GEMINI_MODEL,
           contents: systemPrompt
         });
 
@@ -149,6 +152,13 @@ const getAiAdvisorChat = async (req, res) => {
     res.status(500).json({ success: false, message: 'AI Chat Error', error: error.message });
   }
 };
+let GoogleGenerativeAI;
+try {
+  GoogleGenerativeAI = require('@google/generative-ai').GoogleGenerativeAI;
+} catch (e) {
+  // Fallback if generative-ai is not installed yet
+}
+
 // 3. Multimodal Receipt OCR Scanner (Gemini Vision)
 const scanReceipt = async (req, res) => {
   try {
@@ -159,23 +169,39 @@ const scanReceipt = async (req, res) => {
     const apiKey = process.env.GEMINI_API_KEY;
     if (apiKey) {
       try {
-        const ai = new GoogleGenAI({ apiKey });
         const base64Image = req.file.buffer.toString('base64');
-        const mimeType = req.file.mimetype;
+        const mimeType = req.file.mimetype || 'image/jpeg';
+        let responseText = '';
 
-        const response = await ai.models.generateContent({
-          model: 'gemini-1.5-flash',
-          contents: [
-            {
-              inlineData: { data: base64Image, mimeType: mimeType }
-            },
-            'Extract transaction data from this receipt image. Return valid JSON matching schema: { "title": string, "amount": number, "type": "expense", "category": string, "date": "YYYY-MM-DD" }. Allowed categories: [Food, Rent, Utilities, Entertainment, Travel, Shopping, Medical, Education, Other].'
-          ],
-          config: { responseMimeType: 'application/json' }
-        });
+        if (GoogleGenerativeAI) {
+          const genAI = new GoogleGenerativeAI(apiKey);
+          const model = genAI.getGenerativeModel({ model: GEMINI_MODEL });
+          const imagePart = { inlineData: { data: base64Image, mimeType } };
+          const prompt = 'Extract transaction data from this receipt image. Return ONLY a valid JSON object matching schema: { "title": "Merchant/Store Name", "amount": 0.00, "category": "Food/Rent/Utilities/Entertainment/Travel/Shopping/Medical/Education/Other", "date": "YYYY-MM-DD", "type": "expense" }.';
+          
+          const result = await model.generateContent([prompt, imagePart]);
+          responseText = result.response.text();
+        } else if (GoogleGenAI) {
+          const ai = new GoogleGenAI({ apiKey });
+          const response = await ai.models.generateContent({
+            model: GEMINI_MODEL,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { data: base64Image, mimeType } },
+                  { text: 'Extract transaction data from this receipt image. Return ONLY valid JSON schema: { "title": string, "amount": number, "type": "expense", "category": string, "date": "YYYY-MM-DD" }.' }
+                ]
+              }
+            ],
+            config: { responseMimeType: 'application/json' }
+          });
+          responseText = typeof response.text === 'function' ? response.text() : (response.text || response?.candidates?.[0]?.content?.parts?.[0]?.text || '');
+        }
 
-        if (response && response.text) {
-          const parsed = JSON.parse(response.text);
+        if (responseText) {
+          const cleanJson = responseText.replace(/```json/gi, '').replace(/```/g, '').trim();
+          const parsed = JSON.parse(cleanJson);
           return res.status(200).json({
             success: true,
             source: 'gemini-vision',
@@ -189,7 +215,11 @@ const scanReceipt = async (req, res) => {
           });
         }
       } catch (llmErr) {
-        console.warn('⚠️ Gemini Vision API call failed, using fallback:', llmErr.message);
+        console.warn('⚠️ Gemini Vision API call failed:', llmErr.message);
+        return res.status(400).json({
+          success: false,
+          message: `Gemini API Error: ${llmErr.message || 'Invalid API Key or payload'}`
+        });
       }
     }
 

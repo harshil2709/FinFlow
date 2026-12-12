@@ -534,14 +534,23 @@ function App() {
       const headers = { ...getAuthHeaders() };
       delete headers['Content-Type']; // Crucial: Remove application/json so browser sets multipart/form-data boundary automatically
 
-      const res = await fetch(`${API_BASE}/ai/scan-receipt`, {
+      const targetUrl = `${API_BASE}/ai/scan-receipt`;
+      console.log('Uploading receipt to:', targetUrl);
+
+      const res = await fetch(targetUrl, {
         method: 'POST',
         headers,
         body: formData
       });
 
-      const data = await res.json();
-      if (data.success && data.data) {
+      let data;
+      try {
+        data = await res.json();
+      } catch (jsonErr) {
+        throw new Error(`Server at ${targetUrl} returned HTTP ${res.status}`);
+      }
+
+      if (res.ok && data.success && data.data) {
         // Pre-fill Transaction Form state
         setFormTitle(data.data.title || 'Scanned Receipt');
         setFormAmount(data.data.amount ? String(data.data.amount) : '');
@@ -553,11 +562,11 @@ function App() {
         setShowAddModal(true);
         addToast(`✨ Receipt parsed! Pre-filled ${data.data.title} (${currencySymbol}${data.data.amount})`, 'success');
       } else {
-        addToast(data.message || 'Could not parse receipt image.', 'error');
+        addToast(data?.message || `Server error (${res.status})`, 'error');
       }
     } catch (err) {
       console.error('Receipt Scan Error:', err);
-      addToast('Error uploading or scanning receipt image.', 'error');
+      addToast(`Notice: ${err.message}`, 'error');
     } finally {
       setIsScanningReceipt(false);
       if (fileInputRef.current) fileInputRef.current.value = '';

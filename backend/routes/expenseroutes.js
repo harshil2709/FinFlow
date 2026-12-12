@@ -34,7 +34,15 @@ router.get("/auth/me", protect, getMe);
 // AI & LLM Endpoints
 router.post("/ai/parse-prompt", parsePromptToExpense);
 router.post("/ai/advisor-chat", getAiAdvisorChat);
-router.post("/ai/scan-receipt", upload.single("receipt"), scanReceipt);
+router.post("/ai/scan-receipt", (req, res, next) => {
+  upload.single("receipt")(req, res, (err) => {
+    if (err) {
+      console.error("Multer upload error:", err);
+      return res.status(400).json({ success: false, message: "File upload error: " + err.message });
+    }
+    next();
+  });
+}, scanReceipt);
 // System Status Route
 router.get("/status", getStatus);
 
