@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 
 const { protect } = require("../middleware/authMiddleware");
+const rateLimit = require("../middleware/rateLimit");
 const { registerUser, loginUser, getMe } = require("../controllers/authController");
 
 const {
@@ -26,15 +27,19 @@ const {
 
 const { parsePromptToExpense, getAiAdvisorChat, scanReceipt, upload } = require("../controllers/aiController");
 
+// Brute-force and API-cost protection
+const authLimit = rateLimit({ max: 20, windowMs: 15 * 60 * 1000 });
+const aiLimit = rateLimit({ max: 30, windowMs: 15 * 60 * 1000 });
+
 // Authentication Endpoints
-router.post("/auth/register", registerUser);
-router.post("/auth/login", loginUser);
+router.post("/auth/register", authLimit, registerUser);
+router.post("/auth/login", authLimit, loginUser);
 router.get("/auth/me", protect, getMe);
 
 // AI & LLM Endpoints
-router.post("/ai/parse-prompt", parsePromptToExpense);
-router.post("/ai/advisor-chat", getAiAdvisorChat);
-router.post("/ai/scan-receipt", (req, res, next) => {
+router.post("/ai/parse-prompt", aiLimit, parsePromptToExpense);
+router.post("/ai/advisor-chat", aiLimit, getAiAdvisorChat);
+router.post("/ai/scan-receipt", aiLimit, (req, res, next) => {
   upload.single("receipt")(req, res, (err) => {
     if (err) {
       console.error("Multer upload error:", err);

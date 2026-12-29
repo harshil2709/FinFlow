@@ -46,7 +46,7 @@ export default function Subscriptions({ currencySymbol, subscriptions, onAdd, on
                       </div>
                       <div className="text-right">
                         <p className="text-sm font-medium tabular-nums">{formatMoney(currencySymbol, s.amount)}</p>
-                        <p className={`text-xs font-medium ${urgency}`}>{daysLeft <= 0 ? 'Due Today' : `${daysLeft} days left`}</p>
+                        <p className={`text-xs font-medium ${urgency}`}>{daysLeft < 0 ? 'Overdue' : daysLeft === 0 ? 'Due Today' : `${daysLeft} days left`}</p>
                       </div>
                     </div>
                   );

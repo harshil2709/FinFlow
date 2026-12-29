@@ -26,7 +26,9 @@ import AuthDialog from '@/dialogs/AuthDialog';
 import EditProfileDialog from '@/dialogs/EditProfileDialog';
 import SettingsDialog from '@/dialogs/SettingsDialog';
 import AiCoachDialog from '@/dialogs/AiCoachDialog';
+import Reminders from '@/components/Reminders';
 import { API_BASE, EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '@/lib/constants';
+import { formatDate, toISODate } from '@/lib/format';
 
 function App() {
   // Navigation
@@ -50,7 +52,7 @@ function App() {
   const [formAmount, setFormAmount] = useState('');
   const [formType, setFormType] = useState('expense');
   const [formCategory, setFormCategory] = useState(EXPENSE_CATEGORIES[0]);
-  const [formDate, setFormDate] = useState(new Date().toISOString().split('T')[0]);
+  const [formDate, setFormDate] = useState(toISODate());
   const [formDescription, setFormDescription] = useState('');
 
   // Form inputs (Budget)
@@ -74,7 +76,7 @@ function App() {
   const [subAmount, setSubAmount] = useState('');
   const [subCycle, setSubCycle] = useState('monthly');
   const [subCategory, setSubCategory] = useState('Entertainment');
-  const [subDueDate, setSubDueDate] = useState(new Date().toISOString().split('T')[0]);
+  const [subDueDate, setSubDueDate] = useState(toISODate());
   const [editingSub, setEditingSub] = useState(null);
 
   // Savings Goals State
@@ -85,7 +87,7 @@ function App() {
   const [goalTitle, setGoalTitle] = useState('');
   const [goalTarget, setGoalTarget] = useState('');
   const [goalCurrent, setGoalCurrent] = useState('');
-  const [goalDate, setGoalDate] = useState(new Date().toISOString().split('T')[0]);
+  const [goalDate, setGoalDate] = useState(toISODate());
   const [goalCategory, setGoalCategory] = useState('Savings');
   const [depositAmount, setDepositAmount] = useState('');
 
@@ -120,6 +122,13 @@ function App() {
     setShowSettingsModal(false);
   };
 
+  const handleCloseSettings = () => {
+    setCurrencySymbol(localStorage.getItem('finflow_currency') || '₹');
+    setAlertBudgetWarnings(localStorage.getItem('finflow_alert_budget') !== 'false');
+    setAlertSubReminders(localStorage.getItem('finflow_alert_sub') !== 'false');
+    setShowSettingsModal(false);
+  };
+
   // Authentication State
   const [currentUser, setCurrentUser] = useState(() => {
     try {
@@ -150,7 +159,7 @@ function App() {
     }
     const updatedUser = currentUser 
       ? { ...currentUser, name: editProfileName.trim() }
-      : { id: 'local_user', name: editProfileName.trim(), email: 'harshiljain2709@gmail.com' };
+      : { id: 'local_user', name: editProfileName.trim(), email: 'user@finflow.app' };
     
     setCurrentUser(updatedUser);
     localStorage.setItem('finflow_user', JSON.stringify(updatedUser));
@@ -203,10 +212,6 @@ function App() {
         setAuthPassword('');
         setAuthName('');
         setAuthEmail('');
-        // Trigger data refetch for logged in user
-        fetchTransactions();
-        fetchSubscriptions();
-        getBudgets();
       } else {
         setAuthError(data.error || 'Authentication failed. Please try again.');
       }
@@ -227,22 +232,33 @@ function App() {
     setShowAuthModal(true);
   };
 
-  const handleLogout = () => {
+  const clearSession = () => {
     setAuthToken('');
     setCurrentUser(null);
     localStorage.removeItem('finflow_token');
     localStorage.removeItem('finflow_user');
-    addToast('Logged out successfully', 'info');
     setShowProfileMenu(false);
     setTransactions([]);
     setBudgets([]);
     setSubscriptions([]);
+    setGoals([]);
+  };
+
+  const handleLogout = () => {
+    clearSession();
+    addToast('Logged out successfully', 'info');
   };
 
   // Fetch all transactions
   const fetchTransactions = async () => {
     try {
       const res = await fetch(`${API_BASE}/expenses`, { headers: getAuthHeaders() });
+      if (res.status === 401) {
+        clearSession();
+        addToast('Your session has expired. Please sign in again.', 'error');
+        openAuthModal('login');
+        return;
+      }
       const data = await res.json();
       if (data.success && Array.isArray(data.data)) {
         setTransactions(data.data);
@@ -435,7 +451,7 @@ function App() {
           addToast(postData.message || 'Failed to auto-log transaction', 'error');
         }
       } else {
-        addToast('AI parsing failed. Try manual entry.', 'error');
+        addToast(data.message || 'AI parsing failed. Try manual entry.', 'error');
       }
     } catch (err) {
       console.error(err);
@@ -466,7 +482,7 @@ function App() {
       if (data.success) {
         setAiChatMessages((prev) => [...prev, { sender: 'ai', text: data.answer }]);
       } else {
-        setAiChatMessages((prev) => [...prev, { sender: 'ai', text: 'Sorry, I am having trouble answering right now.' }]);
+        setAiChatMessages((prev) => [...prev, { sender: 'ai', text: data.message || 'Sorry, I am having trouble answering right now.' }]);
       }
     } catch (err) {
       setAiChatMessages((prev) => [...prev, { sender: 'ai', text: 'Network error communicating with AI Advisor.' }]);
@@ -511,7 +527,9 @@ function App() {
       }
 
       if (res.ok && data.success && data.data) {
-        // Pre-fill Transaction Form state
+        // Pre-fill Transaction Form state (always a new entry, never an edit)
+        setEditingTransaction(null);
+        setFormDescription('');
         setFormTitle(data.data.title || 'Scanned Receipt');
         setFormAmount(data.data.amount ? String(data.data.amount) : '');
         setFormCategory(data.data.category || 'Shopping');
@@ -538,24 +556,29 @@ function App() {
       addToast('No transaction data to export', 'error');
       return;
     }
-    const headers = ['Date', 'Title', 'Type', 'Category', 'Amount (INR)', 'Description'];
+    const cell = (value) => {
+      const text = String(value ?? '');
+      return `"${(/^[=+\-@]/.test(text) ? `'${text}` : text).replace(/"/g, '""')}"`;
+    };
+    const headers = ['Date', 'Title', 'Type', 'Category', `Amount (${currencySymbol})`, 'Description'];
     const rows = filteredTransactions.map((t) => [
       new Date(t.date).toISOString().split('T')[0],
-      `"${t.title.replace(/"/g, '""')}"`,
+      cell(t.title),
       t.type,
-      `"${t.category}"`,
+      cell(t.category),
       t.amount,
-      `"${(t.description || '').replace(/"/g, '""')}"`
+      cell(t.description)
     ]);
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows.map(r => r.join(','))].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const csv = '\uFEFF' + [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `FinFlow_Statement_${new Date().toISOString().split('T')[0]}.csv`);
+    link.href = url;
+    link.download = `FinFlow_Statement_${toISODate()}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
     addToast('Downloaded CSV Financial Statement', 'success');
   };
 
@@ -567,14 +590,10 @@ function App() {
     fetchDbStatus();
   }, [authToken]);
 
-  // Sync category select on type change
-  useEffect(() => {
-    if (formType === 'expense') {
-      setFormCategory(EXPENSE_CATEGORIES[0]);
-    } else {
-      setFormCategory(INCOME_CATEGORIES[0]);
-    }
-  }, [formType]);
+  const changeFormType = (type) => {
+    setFormType(type);
+    setFormCategory(type === 'expense' ? EXPENSE_CATEGORIES[0] : INCOME_CATEGORIES[0]);
+  };
 
   // Open modal for editing
   const handleOpenEdit = (t) => {
@@ -595,7 +614,7 @@ function App() {
     setFormAmount('');
     setFormType('expense');
     setFormCategory(EXPENSE_CATEGORIES[0]);
-    setFormDate(new Date().toISOString().split('T')[0]);
+    setFormDate(toISODate());
     setFormDescription('');
     setShowAddModal(true);
   };
@@ -770,7 +789,7 @@ function App() {
   const handleDeleteSubscription = async (id) => {
     if (!(await confirm({ title: 'Delete subscription?', description: 'Are you sure you want to delete this subscription?' }))) return;
     try {
-      const res = await fetch(`${API_BASE}/subscriptions/${id}`, { method: 'DELETE' });
+      const res = await fetch(`${API_BASE}/subscriptions/${id}`, { method: 'DELETE', headers: getAuthHeaders() });
       const data = await res.json();
       if (data.success) {
         addToast('Subscription deleted', 'success');
@@ -790,7 +809,7 @@ function App() {
     try {
       const res = await fetch(`${API_BASE}/subscriptions/${sub._id}`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify({ status: newStatus })
       });
       const data = await res.json();
@@ -810,7 +829,7 @@ function App() {
     setSubAmount('');
     setSubCycle('monthly');
     setSubCategory('Entertainment');
-    setSubDueDate(new Date().toISOString().split('T')[0]);
+    setSubDueDate(toISODate());
     setShowSubModal(true);
   };
 
@@ -828,15 +847,18 @@ function App() {
   // Add Sample Data (Resume wow factor)
   const handleAddSampleData = async () => {
     setLoading(true);
+    // Spread over the current month, so monthly budgets have something to show
+    const today = new Date();
+    const daysAgo = (n) => toISODate(new Date(today.getFullYear(), today.getMonth(), Math.max(1, today.getDate() - n)));
     const sampleTransactions = [
-      { title: 'Monthly Salary', amount: 85000, type: 'income', category: 'Salary', date: '2026-07-01', description: 'Main job payroll' },
-      { title: 'Apartment Rent', amount: 15000, type: 'expense', category: 'Rent', date: '2026-07-02', description: 'July rent payment' },
-      { title: 'Gourmet Dinner', amount: 1200, type: 'expense', category: 'Food', date: '2026-07-04', description: 'Dinner with friends' },
-      { title: 'Freelance Web Design', amount: 20000, type: 'income', category: 'Freelance', date: '2026-07-05', description: 'Portfolio landing page UI' },
-      { title: 'Electricity & Internet', amount: 2400, type: 'expense', category: 'Utilities', date: '2026-07-06', description: 'Broadband + power' },
-      { title: 'Petrol refuel', amount: 1800, type: 'expense', category: 'Travel', date: '2026-07-07', description: 'Car tank full' },
-      { title: 'Movie Night & Snacks', amount: 950, type: 'expense', category: 'Entertainment', date: '2026-07-08', description: 'Watched sci-fi flick' },
-      { title: 'Sneakers Purchase', amount: 4500, type: 'expense', category: 'Shopping', date: '2026-07-09', description: 'New running shoes' }
+      { title: 'Monthly Salary', amount: 85000, type: 'income', category: 'Salary', date: daysAgo(8), description: 'Main job payroll' },
+      { title: 'Apartment Rent', amount: 15000, type: 'expense', category: 'Rent', date: daysAgo(7), description: 'Monthly rent payment' },
+      { title: 'Gourmet Dinner', amount: 1200, type: 'expense', category: 'Food', date: daysAgo(5), description: 'Dinner with friends' },
+      { title: 'Freelance Web Design', amount: 20000, type: 'income', category: 'Freelance', date: daysAgo(4), description: 'Portfolio landing page UI' },
+      { title: 'Electricity & Internet', amount: 2400, type: 'expense', category: 'Utilities', date: daysAgo(3), description: 'Broadband + power' },
+      { title: 'Petrol refuel', amount: 1800, type: 'expense', category: 'Travel', date: daysAgo(2), description: 'Car tank full' },
+      { title: 'Movie Night & Snacks', amount: 950, type: 'expense', category: 'Entertainment', date: daysAgo(1), description: 'Watched sci-fi flick' },
+      { title: 'Sneakers Purchase', amount: 4500, type: 'expense', category: 'Shopping', date: daysAgo(0), description: 'New running shoes' }
     ];
 
     const sampleBudgets = [
@@ -860,60 +882,30 @@ function App() {
     ];
 
     try {
-      // Add transactions
-      for (let t of sampleTransactions) {
-        await fetch(`${API_BASE}/expenses`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(t)
-        });
+      const batches = [['expenses', sampleTransactions], ['budgets', sampleBudgets], ['subscriptions', sampleSubs], ['goals', sampleGoals]];
+      for (const [path, items] of batches) {
+        for (const item of items) {
+          const res = await fetch(`${API_BASE}/${path}`, { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify(item) });
+          if (!res.ok) throw new Error(`Demo ${path} failed with ${res.status}`);
+        }
       }
-
-      // Add budgets
-      for (let b of sampleBudgets) {
-        await fetch(`${API_BASE}/budgets`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(b)
-        });
-      }
-
-      // Add subscriptions
-      for (let s of sampleSubs) {
-        await fetch(`${API_BASE}/subscriptions`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(s)
-        });
-      }
-
-      // Add sample goals
-      for (let g of sampleGoals) {
-        await fetch(`${API_BASE}/goals`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(g)
-        });
-      }
-
       addToast('Loaded mock financial database!', 'success');
+    } catch (err) {
+      console.error(err);
+      addToast('Error inserting sample data', 'error');
+    } finally {
       fetchTransactions();
       getBudgets();
       fetchSubscriptions();
       fetchGoals();
-    } catch (err) {
-      console.error(err);
-      addToast('Error inserting sample data', 'error');
     }
   };
 
-
-
   // Export database as JSON backup
   const exportJSON = () => {
-    const dataStr = JSON.stringify({ transactions, budgets }, null, 2);
+    const dataStr = JSON.stringify({ transactions, budgets, subscriptions, goals }, null, 2);
     const dataUri = 'data:application/json;charset=utf-8,'+ encodeURIComponent(dataStr);
-    const exportFileDefaultName = `FinFlow_Backup_${new Date().toISOString().split('T')[0]}.json`;
+    const exportFileDefaultName = `FinFlow_Backup_${toISODate()}.json`;
     
     const linkElement = document.createElement('a');
     linkElement.setAttribute('href', dataUri);
@@ -927,13 +919,14 @@ function App() {
   const handleResetDatabase = async () => {
     if (!(await confirm({ title: 'Delete all data?', description: 'WARNING: This will delete all transactions, budgets, subscriptions and goals permanently! Are you sure?', actionLabel: 'Delete everything' }))) return;
     try {
-      const res = await fetch(`${API_BASE}/reset`, { method: 'DELETE' });
+      const res = await fetch(`${API_BASE}/reset`, { method: 'DELETE', headers: getAuthHeaders() });
       const data = await res.json();
       if (data.success) {
         addToast('Database wiped successfully', 'success');
         fetchTransactions();
         getBudgets();
         fetchSubscriptions();
+        fetchGoals();
         setShowProfileMenu(false);
       } else {
         addToast('Failed to wipe database', 'error');
@@ -1012,9 +1005,7 @@ function App() {
       }
       if (endDate) {
         // Include full day
-        const end = new Date(endDate);
-        end.setHours(23, 59, 59, 999);
-        matchesDate = matchesDate && new Date(t.date) <= end;
+        matchesDate = matchesDate && new Date(t.date) <= new Date(`${endDate}T23:59:59.999Z`);
       }
 
       return matchesSearch && matchesType && matchesCategory && matchesDate;
@@ -1053,7 +1044,7 @@ function App() {
     // Group totals by date
     const datesMap = {};
     sorted.forEach((t) => {
-      const d = new Date(t.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+      const d = new Date(t.date).toISOString().slice(0, 10);
       if (!datesMap[d]) {
         datesMap[d] = { income: 0, expense: 0 };
       }
@@ -1064,9 +1055,10 @@ function App() {
       }
     });
 
-    const labels = Object.keys(datesMap).slice(-8); // Show last 8 active days
-    const incomeData = labels.map(l => datesMap[l].income);
-    const expenseData = labels.map(l => datesMap[l].expense);
+    const days = Object.keys(datesMap).slice(-8); // Show last 8 active days
+    const labels = days.map((d) => formatDate(d, { month: 'short', day: 'numeric' }));
+    const incomeData = days.map((d) => datesMap[d].income);
+    const expenseData = days.map((d) => datesMap[d].expense);
 
     return {
       labels,
@@ -1094,8 +1086,9 @@ function App() {
   // Calculate actual category expenses for budgets
   const categoryExpenses = useMemo(() => {
     const totals = {};
+    const month = toISODate().slice(0, 7);
     transactions.forEach((t) => {
-      if (t.type === 'expense') {
+      if (t.type === 'expense' && new Date(t.date).toISOString().startsWith(month)) {
         totals[t.category] = (totals[t.category] || 0) + t.amount;
       }
     });
@@ -1162,7 +1155,7 @@ function App() {
 
   const openNewGoal = () => {
     setGoalTitle(''); setGoalTarget(''); setGoalCurrent(''); setGoalCategory('Savings');
-    setGoalDate(new Date().toISOString().split('T')[0]);
+    setGoalDate(toISODate());
     setShowGoalModal(true);
   };
 
@@ -1225,7 +1218,7 @@ function App() {
         return (
           <Goals
             currencySymbol={currencySymbol} goals={goals}
-            onNew={openNewGoal} onCreateFirst={() => setShowGoalModal(true)}
+            onNew={openNewGoal} onCreateFirst={openNewGoal}
             onDeposit={openDeposit} onDelete={handleDeleteGoal}
           />
         );
@@ -1250,6 +1243,12 @@ function App() {
         return (
           <>
             <PageHeader {...PAGE_META.dashboard} />
+            <div className="mb-4 space-y-2 empty:hidden">
+              <Reminders
+                currencySymbol={currencySymbol} budgets={budgets} categoryExpenses={categoryExpenses}
+                subscriptions={subscriptions} showBudgets={alertBudgetWarnings} showSubscriptions={alertSubReminders}
+              />
+            </div>
             <Dashboard
               currencySymbol={currencySymbol} stats={computedStats} transactions={transactions}
               budgets={budgets} categoryExpenses={categoryExpenses}
@@ -1316,7 +1315,7 @@ function App() {
         open={showAddModal} onClose={() => setShowAddModal(false)} editing={!!editingTransaction}
         currencySymbol={currencySymbol} onSubmit={handleSubmitTransaction}
         title={formTitle} setTitle={setFormTitle} amount={formAmount} setAmount={setFormAmount}
-        type={formType} setType={setFormType} category={formCategory} setCategory={setFormCategory}
+        type={formType} setType={changeFormType} category={formCategory} setCategory={setFormCategory}
         date={formDate} setDate={setFormDate} description={formDescription} setDescription={setFormDescription}
       />
 
@@ -1365,7 +1364,7 @@ function App() {
       />
 
       <SettingsDialog
-        open={showSettingsModal} onClose={() => setShowSettingsModal(false)} onSave={handleSaveSettings}
+        open={showSettingsModal} onClose={handleCloseSettings} onSave={handleSaveSettings}
         currencySymbol={currencySymbol} setCurrencySymbol={setCurrencySymbol} dbConnected={dbStatus.connected}
         onExportJSON={exportJSON} onExportCSV={exportCSV}
         budgetAlerts={alertBudgetWarnings} setBudgetAlerts={setAlertBudgetWarnings}

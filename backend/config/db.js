@@ -5,7 +5,7 @@ let isConnected = false;
 const connectDB = async () => {
     try {
         const conn = await mongoose.connect(process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/expense-tracker", {
-            serverSelectionTimeoutMS: 2000 // 2 seconds timeout
+            serverSelectionTimeoutMS: 10000 // cold starts to a cloud cluster can be slow
         });
         console.log(`MongoDB Connected: ${conn.connection.host}`);
         isConnected = true;

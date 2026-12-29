@@ -164,6 +164,7 @@ export default function Dashboard({
           <Card>
             <CardHeader>
               <CardTitle>Budget Compliance</CardTitle>
+              <CardDescription>This month</CardDescription>
               <CardAction>
                 <Button variant="outline" size="sm" onClick={onSetLimit}>Set Limit</Button>
               </CardAction>

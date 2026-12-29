@@ -45,6 +45,7 @@ export default function Budgets({
         <Card>
           <CardHeader>
             <CardTitle>Active Budgets</CardTitle>
+            <CardDescription>Compared with what you have spent this month.</CardDescription>
           </CardHeader>
           <CardContent>
             {budgets.length === 0 ? (

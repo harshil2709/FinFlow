@@ -55,7 +55,7 @@ export default function Header({
               <DropdownMenuItem onSelect={onProfile}><User /> My Profile</DropdownMenuItem>
               <DropdownMenuItem onSelect={onSettings}><Settings /> Account Settings</DropdownMenuItem>
               <DropdownMenuSeparator />
-              <DropdownMenuItem variant="destructive" onSelect={onDeleteAccount}><Trash2 /> Delete Account</DropdownMenuItem>
+              <DropdownMenuItem variant="destructive" onSelect={onDeleteAccount}><Trash2 /> Delete All Data</DropdownMenuItem>
               <DropdownMenuItem onSelect={onLogout}><LogOut /> Log Out</DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>

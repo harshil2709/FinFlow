@@ -4,6 +4,7 @@ const Subscription = require("../models/Subscription");
 const Goal = require("../models/Goal");
 const { getIsConnected } = require("../config/db");
 const { isRedisConnected, getCachedData, setCachedData, deleteCachedData } = require("../config/redis");
+const { ownedBy, pick, validate, isValidId } = require("../utils/validation");
 const fs = require("fs");
 const path = require("path");
 
@@ -47,6 +48,20 @@ const writeLocalData = (filePath, data) => {
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
 };
 
+const EXPENSE_FIELDS = ["title", "amount", "type", "category", "date", "description"];
+const SUBSCRIPTION_FIELDS = ["title", "amount", "billingCycle", "category", "nextDueDate", "status"];
+const GOAL_FIELDS = ["title", "targetAmount", "currentAmount", "targetDate", "category"];
+
+const newLocalId = () => `${Date.now()}${Math.floor(Math.random() * 1000)}`;
+const badRequest = (res, message) => res.status(400).json({ success: false, message });
+const notFound = (res, message) => res.status(404).json({ success: false, message });
+
+// Log the detail on the server; never send internals to the client
+const serverError = (res, error) => {
+    console.error(error);
+    res.status(500).json({ success: false, message: "Server Error" });
+};
+
 // --- Transaction Controllers ---
 
 // Helper to build per-user Redis cache key
@@ -81,14 +96,11 @@ const getExpenses = async (req, res) => {
                 }
             }
 
-            let query = {};
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                query.user = req.user.id;
-            }
+            let query = ownedBy(req);
 
             if (type) query.type = type;
             if (category) query.category = category;
-            if (search) query.title = { $regex: search, $options: "i" };
+            if (search) query.title = { $regex: String(search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
             if (startDate || endDate) {
                 query.date = {};
                 if (startDate) query.date.$gte = new Date(startDate);
@@ -146,11 +158,7 @@ const getExpenses = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -166,6 +174,9 @@ const addExpense = async (req, res) => {
             });
         }
 
+        const invalid = validate(pick(req.body, EXPENSE_FIELDS.filter((f) => req.body[f] !== ""))).error;
+        if (invalid) return badRequest(res, invalid);
+
         if (getIsConnected()) {
             const newExpenseData = {
                 title,
@@ -175,9 +186,7 @@ const addExpense = async (req, res) => {
                 date: date || undefined,
                 description
             };
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                newExpenseData.user = req.user.id;
-            }
+            newExpenseData.user = ownedBy(req).user;
             const expense = await Expense.create(newExpenseData);
             await deleteCachedData(getExpensesCacheKey(req));
             res.status(201).json({
@@ -188,7 +197,7 @@ const addExpense = async (req, res) => {
             // Local JSON Fallback Mode
             const expenses = readLocalData(EXPENSES_FILE);
             const newExpense = {
-                _id: Date.now().toString(), // Mock DB ID
+                _id: newLocalId(),
                 title,
                 amount: parseFloat(amount),
                 type,
@@ -207,11 +216,7 @@ const addExpense = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -219,103 +224,49 @@ const addExpense = async (req, res) => {
 const deleteExpense = async (req, res) => {
     try {
         if (getIsConnected()) {
-            const expense = await Expense.findById(req.params.id);
-
-            if (!expense) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Transaction not found"
-                });
-            }
-
-            await expense.deleteOne();
+            if (!isValidId(req.params.id)) return notFound(res, "Transaction not found");
+            const record = await Expense.findOneAndDelete({ _id: req.params.id, ...ownedBy(req) });
+            if (!record) return notFound(res, "Transaction not found");
             await deleteCachedData(getExpensesCacheKey(req));
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            res.status(200).json({ success: true, data: {} });
         } else {
-            // Local JSON Fallback Mode
-            let expenses = readLocalData(EXPENSES_FILE);
-            const exists = expenses.some((t) => t._id === req.params.id);
-
-            if (!exists) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Transaction not found"
-                });
-            }
-
-            expenses = expenses.filter((t) => t._id !== req.params.id);
-            writeLocalData(EXPENSES_FILE, expenses);
-
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            const records = readLocalData(EXPENSES_FILE);
+            const remaining = records.filter((r) => r._id !== req.params.id);
+            if (remaining.length === records.length) return notFound(res, "Transaction not found");
+            writeLocalData(EXPENSES_FILE, remaining);
+            res.status(200).json({ success: true, data: {} });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
 // Update a transaction
 const updateExpense = async (req, res) => {
     try {
+        const { data: changes, error } = validate(pick(req.body, EXPENSE_FIELDS));
+        if (error) return badRequest(res, error);
+
         if (getIsConnected()) {
-            let expense = await Expense.findById(req.params.id);
-
-            if (!expense) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Transaction not found"
-                });
-            }
-
-            expense = await Expense.findByIdAndUpdate(req.params.id, req.body, {
-                new: true,
-                runValidators: true
-            });
+            if (!isValidId(req.params.id)) return notFound(res, "Transaction not found");
+            const record = await Expense.findOneAndUpdate(
+                { _id: req.params.id, ...ownedBy(req) },
+                changes,
+                { returnDocument: "after", runValidators: true }
+            );
+            if (!record) return notFound(res, "Transaction not found");
             await deleteCachedData(getExpensesCacheKey(req));
-
-            res.status(200).json({
-                success: true,
-                data: expense
-            });
+            res.status(200).json({ success: true, data: record });
         } else {
-            // Local JSON Fallback Mode
-            let expenses = readLocalData(EXPENSES_FILE);
-            const index = expenses.findIndex((t) => t._id === req.params.id);
-
-            if (index === -1) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Transaction not found"
-                });
-            }
-
-            expenses[index] = {
-                ...expenses[index],
-                ...req.body,
-                updatedAt: new Date().toISOString()
-            };
-            writeLocalData(EXPENSES_FILE, expenses);
-
-            res.status(200).json({
-                success: true,
-                data: expenses[index]
-            });
+            const records = readLocalData(EXPENSES_FILE);
+            const index = records.findIndex((r) => r._id === req.params.id);
+            if (index === -1) return notFound(res, "Transaction not found");
+            records[index] = { ...records[index], ...changes, updatedAt: new Date().toISOString() };
+            writeLocalData(EXPENSES_FILE, records);
+            res.status(200).json({ success: true, data: records[index] });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -324,10 +275,7 @@ const updateExpense = async (req, res) => {
 const getBudgets = async (req, res) => {
     try {
         if (getIsConnected()) {
-            let filter = {};
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                filter.user = req.user.id;
-            }
+            let filter = ownedBy(req);
             const budgets = await Budget.find(filter);
             res.status(200).json({
                 success: true,
@@ -342,11 +290,7 @@ const getBudgets = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -361,18 +305,17 @@ const setBudget = async (req, res) => {
             });
         }
 
+        const invalid = validate(pick(req.body, ["category", "limit"])).error;
+        if (invalid) return badRequest(res, invalid);
+
         if (getIsConnected()) {
-            let filter = { category };
-            let updateData = { category, limit };
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                filter.user = req.user.id;
-                updateData.user = req.user.id;
-            }
+            const filter = { category, ...ownedBy(req) };
+            const updateData = { ...filter, limit: Number(limit) };
 
             const budget = await Budget.findOneAndUpdate(
                 filter,
                 updateData,
-                { new: true, upsert: true, runValidators: true }
+                { returnDocument: "after", upsert: true, runValidators: true }
             );
             res.status(200).json({
                 success: true,
@@ -390,7 +333,7 @@ const setBudget = async (req, res) => {
                 updatedBudget = budgets[index];
             } else {
                 updatedBudget = {
-                    _id: Date.now().toString(),
+                    _id: newLocalId(),
                     category,
                     limit: parseFloat(limit),
                     createdAt: new Date().toISOString(),
@@ -406,69 +349,35 @@ const setBudget = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
 const deleteBudget = async (req, res) => {
     try {
         if (getIsConnected()) {
-            const budget = await Budget.findById(req.params.id);
-
-            if (!budget) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Budget limit not found"
-                });
-            }
-
-            await budget.deleteOne();
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            if (!isValidId(req.params.id)) return notFound(res, "Budget limit not found");
+            const record = await Budget.findOneAndDelete({ _id: req.params.id, ...ownedBy(req) });
+            if (!record) return notFound(res, "Budget limit not found");
+            res.status(200).json({ success: true, data: {} });
         } else {
-            // Local JSON Fallback Mode
-            let budgets = readLocalData(BUDGETS_FILE);
-            const exists = budgets.some((b) => b._id === req.params.id);
-
-            if (!exists) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Budget limit not found"
-                });
-            }
-
-            budgets = budgets.filter((b) => b._id !== req.params.id);
-            writeLocalData(BUDGETS_FILE, budgets);
-
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            const records = readLocalData(BUDGETS_FILE);
+            const remaining = records.filter((r) => r._id !== req.params.id);
+            if (remaining.length === records.length) return notFound(res, "Budget limit not found");
+            writeLocalData(BUDGETS_FILE, remaining);
+            res.status(200).json({ success: true, data: {} });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
 const resetDatabase = async (req, res) => {
     try {
         if (getIsConnected()) {
-            await Expense.deleteMany({});
-            await Budget.deleteMany({});
-            await Subscription.deleteMany({});
-            await Goal.deleteMany({});
+            const owner = ownedBy(req);
+            await Promise.all([Expense, Budget, Subscription, Goal].map((Model) => Model.deleteMany(owner)));
             await deleteCachedData(getExpensesCacheKey(req));
-            await deleteCachedData("expenses:guest_user_id");
         } else {
             writeLocalData(EXPENSES_FILE, []);
             writeLocalData(BUDGETS_FILE, []);
@@ -480,11 +389,7 @@ const resetDatabase = async (req, res) => {
             message: "Database reset successfully"
         });
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -508,10 +413,7 @@ const getStatus = async (req, res) => {
 const getSubscriptions = async (req, res) => {
     try {
         if (getIsConnected()) {
-            let filter = {};
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                filter.user = req.user.id;
-            }
+            let filter = ownedBy(req);
             const subscriptions = await Subscription.find(filter).sort({ nextDueDate: 1 });
             res.status(200).json({
                 success: true,
@@ -528,11 +430,7 @@ const getSubscriptions = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -547,6 +445,9 @@ const addSubscription = async (req, res) => {
             });
         }
 
+        const invalid = validate(pick(req.body, SUBSCRIPTION_FIELDS.filter((f) => req.body[f] !== ""))).error;
+        if (invalid) return badRequest(res, invalid);
+
         if (getIsConnected()) {
             const subData = {
                 title,
@@ -556,9 +457,7 @@ const addSubscription = async (req, res) => {
                 nextDueDate,
                 status: status || "active"
             };
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                subData.user = req.user.id;
-            }
+            subData.user = ownedBy(req).user;
             const subscription = await Subscription.create(subData);
             res.status(201).json({
                 success: true,
@@ -567,7 +466,7 @@ const addSubscription = async (req, res) => {
         } else {
             const subscriptions = readLocalData(SUBSCRIPTIONS_FILE);
             const newSub = {
-                _id: Date.now().toString(),
+                _id: newLocalId(),
                 title,
                 amount: parseFloat(amount),
                 billingCycle,
@@ -585,98 +484,53 @@ const addSubscription = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
 const deleteSubscription = async (req, res) => {
     try {
         if (getIsConnected()) {
-            const subscription = await Subscription.findById(req.params.id);
-            if (!subscription) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Subscription not found"
-                });
-            }
-            await subscription.deleteOne();
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            if (!isValidId(req.params.id)) return notFound(res, "Subscription not found");
+            const record = await Subscription.findOneAndDelete({ _id: req.params.id, ...ownedBy(req) });
+            if (!record) return notFound(res, "Subscription not found");
+            res.status(200).json({ success: true, data: {} });
         } else {
-            let subscriptions = readLocalData(SUBSCRIPTIONS_FILE);
-            const exists = subscriptions.some((s) => s._id === req.params.id);
-            if (!exists) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Subscription not found"
-                });
-            }
-            subscriptions = subscriptions.filter((s) => s._id !== req.params.id);
-            writeLocalData(SUBSCRIPTIONS_FILE, subscriptions);
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            const records = readLocalData(SUBSCRIPTIONS_FILE);
+            const remaining = records.filter((r) => r._id !== req.params.id);
+            if (remaining.length === records.length) return notFound(res, "Subscription not found");
+            writeLocalData(SUBSCRIPTIONS_FILE, remaining);
+            res.status(200).json({ success: true, data: {} });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
 const updateSubscription = async (req, res) => {
     try {
+        const { data: changes, error } = validate(pick(req.body, SUBSCRIPTION_FIELDS));
+        if (error) return badRequest(res, error);
+
         if (getIsConnected()) {
-            let subscription = await Subscription.findById(req.params.id);
-            if (!subscription) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Subscription not found"
-                });
-            }
-            subscription = await Subscription.findByIdAndUpdate(req.params.id, req.body, {
-                new: true,
-                runValidators: true
-            });
-            res.status(200).json({
-                success: true,
-                data: subscription
-            });
+            if (!isValidId(req.params.id)) return notFound(res, "Subscription not found");
+            const record = await Subscription.findOneAndUpdate(
+                { _id: req.params.id, ...ownedBy(req) },
+                changes,
+                { returnDocument: "after", runValidators: true }
+            );
+            if (!record) return notFound(res, "Subscription not found");
+            res.status(200).json({ success: true, data: record });
         } else {
-            let subscriptions = readLocalData(SUBSCRIPTIONS_FILE);
-            const index = subscriptions.findIndex((s) => s._id === req.params.id);
-            if (index === -1) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Subscription not found"
-                });
-            }
-            subscriptions[index] = {
-                ...subscriptions[index],
-                ...req.body,
-                updatedAt: new Date().toISOString()
-            };
-            writeLocalData(SUBSCRIPTIONS_FILE, subscriptions);
-            res.status(200).json({
-                success: true,
-                data: subscriptions[index]
-            });
+            const records = readLocalData(SUBSCRIPTIONS_FILE);
+            const index = records.findIndex((r) => r._id === req.params.id);
+            if (index === -1) return notFound(res, "Subscription not found");
+            records[index] = { ...records[index], ...changes, updatedAt: new Date().toISOString() };
+            writeLocalData(SUBSCRIPTIONS_FILE, records);
+            res.status(200).json({ success: true, data: records[index] });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -685,10 +539,7 @@ const updateSubscription = async (req, res) => {
 const getGoals = async (req, res) => {
     try {
         if (getIsConnected()) {
-            let filter = {};
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                filter.user = req.user.id;
-            }
+            let filter = ownedBy(req);
             const goals = await Goal.find(filter).sort({ targetDate: 1 });
             res.status(200).json({
                 success: true,
@@ -705,11 +556,7 @@ const getGoals = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
@@ -724,6 +571,9 @@ const addGoal = async (req, res) => {
             });
         }
 
+        const invalid = validate(pick(req.body, GOAL_FIELDS.filter((f) => req.body[f] !== "" && req.body[f] !== null))).error;
+        if (invalid) return badRequest(res, invalid);
+
         if (getIsConnected()) {
             const goalData = {
                 title,
@@ -732,9 +582,7 @@ const addGoal = async (req, res) => {
                 targetDate,
                 category: category || "Savings"
             };
-            if (req.user && req.user.id && req.user.id !== 'guest_user_id') {
-                goalData.user = req.user.id;
-            }
+            goalData.user = ownedBy(req).user;
             const goal = await Goal.create(goalData);
             res.status(201).json({
                 success: true,
@@ -743,7 +591,7 @@ const addGoal = async (req, res) => {
         } else {
             const goals = readLocalData(GOALS_FILE);
             const newGoal = {
-                _id: Date.now().toString(),
+                _id: newLocalId(),
                 title,
                 targetAmount: parseFloat(targetAmount),
                 currentAmount: currentAmount ? parseFloat(currentAmount) : 0,
@@ -760,98 +608,53 @@ const addGoal = async (req, res) => {
             });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
 const updateGoal = async (req, res) => {
     try {
+        const { data: changes, error } = validate(pick(req.body, GOAL_FIELDS));
+        if (error) return badRequest(res, error);
+
         if (getIsConnected()) {
-            let goal = await Goal.findById(req.params.id);
-            if (!goal) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Savings goal not found"
-                });
-            }
-            goal = await Goal.findByIdAndUpdate(req.params.id, req.body, {
-                new: true,
-                runValidators: true
-            });
-            res.status(200).json({
-                success: true,
-                data: goal
-            });
+            if (!isValidId(req.params.id)) return notFound(res, "Savings goal not found");
+            const record = await Goal.findOneAndUpdate(
+                { _id: req.params.id, ...ownedBy(req) },
+                changes,
+                { returnDocument: "after", runValidators: true }
+            );
+            if (!record) return notFound(res, "Savings goal not found");
+            res.status(200).json({ success: true, data: record });
         } else {
-            let goals = readLocalData(GOALS_FILE);
-            const index = goals.findIndex((g) => g._id === req.params.id);
-            if (index === -1) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Savings goal not found"
-                });
-            }
-            goals[index] = {
-                ...goals[index],
-                ...req.body,
-                updatedAt: new Date().toISOString()
-            };
-            writeLocalData(GOALS_FILE, goals);
-            res.status(200).json({
-                success: true,
-                data: goals[index]
-            });
+            const records = readLocalData(GOALS_FILE);
+            const index = records.findIndex((r) => r._id === req.params.id);
+            if (index === -1) return notFound(res, "Savings goal not found");
+            records[index] = { ...records[index], ...changes, updatedAt: new Date().toISOString() };
+            writeLocalData(GOALS_FILE, records);
+            res.status(200).json({ success: true, data: records[index] });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 
 const deleteGoal = async (req, res) => {
     try {
         if (getIsConnected()) {
-            const goal = await Goal.findById(req.params.id);
-            if (!goal) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Savings goal not found"
-                });
-            }
-            await goal.deleteOne();
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            if (!isValidId(req.params.id)) return notFound(res, "Savings goal not found");
+            const record = await Goal.findOneAndDelete({ _id: req.params.id, ...ownedBy(req) });
+            if (!record) return notFound(res, "Savings goal not found");
+            res.status(200).json({ success: true, data: {} });
         } else {
-            let goals = readLocalData(GOALS_FILE);
-            const exists = goals.some((g) => g._id === req.params.id);
-            if (!exists) {
-                return res.status(404).json({
-                    success: false,
-                    message: "Savings goal not found"
-                });
-            }
-            goals = goals.filter((g) => g._id !== req.params.id);
-            writeLocalData(GOALS_FILE, goals);
-            res.status(200).json({
-                success: true,
-                data: {}
-            });
+            const records = readLocalData(GOALS_FILE);
+            const remaining = records.filter((r) => r._id !== req.params.id);
+            if (remaining.length === records.length) return notFound(res, "Savings goal not found");
+            writeLocalData(GOALS_FILE, remaining);
+            res.status(200).json({ success: true, data: {} });
         }
     } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: "Server Error",
-            error: error.message
-        });
+        serverError(res, error);
     }
 };
 

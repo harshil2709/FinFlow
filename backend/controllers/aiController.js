@@ -1,65 +1,76 @@
 const { GoogleGenAI } = require('@google/genai');
 const multer = require('multer');
-const upload = multer({ storage: multer.memoryStorage() });
+const { EXPENSE_CATEGORIES, INCOME_CATEGORIES } = require('../utils/validation');
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+  fileFilter: (req, file, cb) => {
+    const allowed = /^(image\/|application\/pdf$)/.test(file.mimetype);
+    cb(allowed ? null : new Error('Only images and PDF files are allowed'), allowed);
+  }
+});
 
 // Latest stable Gemini Flash model (configurable via environment variable)
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
 
-// Categories reference
-const EXPENSE_CATEGORIES = ['Food', 'Rent', 'Utilities', 'Entertainment', 'Travel', 'Shopping', 'Medical', 'Education', 'Other'];
-const INCOME_CATEGORIES = ['Salary', 'Freelance', 'Investment', 'Gift', 'Other'];
+// Keywords are matched as whole words, so "business" is not "bus" and "Amazon" keeps its "on"
+const word = (list) => new RegExp(`\\b(?:${list})(?:s|es)?\\b`, 'i');
+
+const EXPENSE_KEYWORDS = [
+  ['Food', word('food|dinner|lunch|breakfast|swiggy|zomato|burger|pizza|restaurant|coffee|cafe|grocery|groceries')],
+  ['Rent', word('rent|flat|house|pg|deposit')],
+  ['Utilities', word('electricity|water|wifi|bill|recharge|phone|internet|gas')],
+  ['Entertainment', word('movie|netflix|spotify|game|cinema|show|party')],
+  ['Travel', word('uber|ola|cab|flight|train|bus|petrol|fuel|travel|taxi')],
+  ['Shopping', word('cloth|clothes|dress|amazon|flipkart|mall|shoe|shopping')],
+  ['Medical', word('hospital|doctor|medicine|pharmacy|health|clinic')],
+  ['Education', word('fee|course|book|tuition|school|college|education')]
+];
+const INCOME_KEYWORDS = [
+  ['Freelance', word('freelance|client|project')],
+  ['Investment', word('dividend|stock|crypto|interest|investment')],
+  ['Gift', word('gift')]
+];
+const INCOME_WORDS = word('earned|received|salary|income|freelance|credited|got paid|got salary|got a gift|dividend');
 
 // Helper: Intelligent Natural Language Parser (Regex + NLP fallback)
 const parsePromptLocally = (text) => {
-  const lower = text.toLowerCase();
-  
-  // Extract numbers (amount)
-  const numberMatch = text.match(/(?:₹|\$|rs\.?|inr)?\s*(\d+(?:,\d+)*(?:\.\d+)?)/i);
-  const amount = numberMatch ? parseFloat(numberMatch[1].replace(/,/g, '')) : 100;
+  // Extract numbers (amount). No number means nothing to log.
+  const numberMatch = text.match(/(\d+(?:,\d+)*(?:\.\d+)?)/);
+  const amount = numberMatch ? parseFloat(numberMatch[1].replace(/,/g, '')) : 0;
 
-  // Determine type
-  const isIncome = /earned|received|salary|income|freelance|got|credited|gift/i.test(lower);
-  const type = isIncome ? 'income' : 'expense';
-
-  // Determine category
-  let category = isIncome ? 'Salary' : 'Other';
-  if (/food|dinner|lunch|breakfast|swiggy|zomato|burger|pizza|restaurant|coffee|cafe/i.test(lower)) category = 'Food';
-  else if (/rent|flat|house|pg|deposit/i.test(lower)) category = 'Rent';
-  else if (/electricity|water|wifi|bill|recharge|phone|internet|gas/i.test(lower)) category = 'Utilities';
-  else if (/movie|netflix|spotify|game|cinema|show|party/i.test(lower)) category = 'Entertainment';
-  else if (/uber|ola|cab|flight|train|bus|petrol|fuel|travel|taxi/i.test(lower)) category = 'Travel';
-  else if (/cloth|dress|amazon|flipkart|mall|shoe|shopping/i.test(lower)) category = 'Shopping';
-  else if (/hospital|doctor|medicine|pharmacy|health|clinic/i.test(lower)) category = 'Medical';
-  else if (/fee|course|book|tuition|school|college|education/i.test(lower)) category = 'Education';
-  else if (/freelance|client|project/i.test(lower)) category = 'Freelance';
-  else if (/dividend|stock|crypto|interest|investment/i.test(lower)) category = 'Investment';
+  const type = INCOME_WORDS.test(text) ? 'income' : 'expense';
+  const match = (type === 'income' ? INCOME_KEYWORDS : EXPENSE_KEYWORDS).find(([, re]) => re.test(text));
+  const category = match ? match[0] : type === 'income' ? 'Salary' : 'Other';
 
   // Extract clean title
   let title = text
-    .replace(/(?:spent|paid|bought|earned|got|credited|for|on|rs\.?|inr|₹|\$|\d+(?:,\d+)*(?:\.\d+)?)/gi, '')
+    .replace(/\b(?:spent|paid|bought|earned|got|credited|received|for|on|rs|inr)\b\.?/gi, '')
+    .replace(/[₹$]|\d+(?:,\d+)*(?:\.\d+)?/g, '')
+    .replace(/\s+/g, ' ')
     .trim();
-  
-  if (!title || title.length < 2) {
+
+  if (title.length < 2) {
     title = `${category} ${type === 'income' ? 'Income' : 'Expense'}`;
   } else {
-    // Capitalize first letter
     title = title.charAt(0).toUpperCase() + title.slice(1);
   }
 
-  return {
-    title,
-    amount,
-    type,
-    category,
-    date: new Date().toISOString().split('T')[0]
-  };
+  return { title, amount, type, category, date: new Date().toISOString().split('T')[0] };
+};
+
+// Keep model output inside the values the app understands
+const safeCategory = (category, type) => {
+  const list = type === 'income' ? INCOME_CATEGORIES : EXPENSE_CATEGORIES;
+  return list.includes(category) ? category : 'Other';
 };
 
 // 1. Natural Language Prompt -> Structured Expense Data
 const parsePromptToExpense = async (req, res) => {
   try {
     const { prompt } = req.body;
-    if (!prompt || typeof prompt !== 'string') {
+    if (!prompt || typeof prompt !== 'string' || prompt.length > 500) {
       return res.status(400).json({ success: false, message: 'Prompt text is required' });
     }
 
@@ -75,17 +86,21 @@ const parsePromptToExpense = async (req, res) => {
 
         if (response && response.text) {
           const parsed = JSON.parse(response.text);
-          return res.status(200).json({
-            success: true,
-            source: 'gemini-llm',
-            data: {
-              title: parsed.title || 'Parsed Transaction',
-              amount: Number(parsed.amount) || 0,
-              type: parsed.type || 'expense',
-              category: parsed.category || 'Other',
-              date: new Date().toISOString().split('T')[0]
-            }
-          });
+          const amount = Number(parsed.amount);
+          const type = parsed.type === 'income' ? 'income' : 'expense';
+          if (amount > 0) {
+            return res.status(200).json({
+              success: true,
+              source: 'gemini-llm',
+              data: {
+                title: parsed.title || 'Parsed Transaction',
+                amount,
+                type,
+                category: safeCategory(parsed.category, type),
+                date: new Date().toISOString().split('T')[0]
+              }
+            });
+          }
         }
       } catch (llmErr) {
         console.warn('⚠️ LLM API call failed, falling back to local NLP parser:', llmErr.message);
@@ -94,6 +109,9 @@ const parsePromptToExpense = async (req, res) => {
 
     // Fallback: Smart Local Natural Language Parser
     const fallbackData = parsePromptLocally(prompt);
+    if (!fallbackData.amount) {
+      return res.status(422).json({ success: false, message: 'Include an amount, e.g. "Spent 450 on Uber"' });
+    }
     return res.status(200).json({
       success: true,
       source: 'smart-nlp-parser',
@@ -101,7 +119,7 @@ const parsePromptToExpense = async (req, res) => {
     });
   } catch (error) {
     console.error('AI Parser Error:', error);
-    res.status(500).json({ success: false, message: 'Failed to parse prompt', error: error.message });
+    res.status(500).json({ success: false, message: 'Failed to parse prompt' });
   }
 };
 
@@ -109,7 +127,7 @@ const parsePromptToExpense = async (req, res) => {
 const getAiAdvisorChat = async (req, res) => {
   try {
     const { query, summaryStats } = req.body;
-    if (!query) {
+    if (typeof query !== 'string' || !query.trim() || query.length > 1000) {
       return res.status(400).json({ success: false, message: 'Query is required' });
     }
 
@@ -149,7 +167,7 @@ const getAiAdvisorChat = async (req, res) => {
       answer
     });
   } catch (error) {
-    res.status(500).json({ success: false, message: 'AI Chat Error', error: error.message });
+    res.status(500).json({ success: false, message: 'AI Chat Error' });
   }
 };
 let GoogleGenerativeAI;
@@ -209,7 +227,7 @@ const scanReceipt = async (req, res) => {
               title: parsed.title || 'Receipt Expense',
               amount: Number(parsed.amount) || 0,
               type: 'expense',
-              category: parsed.category || 'Shopping',
+              category: safeCategory(parsed.category, 'expense'),
               date: parsed.date || new Date().toISOString().split('T')[0]
             }
           });
@@ -223,21 +241,13 @@ const scanReceipt = async (req, res) => {
       }
     }
 
-    // Local Fallback if API Key is missing or rate limited
-    return res.status(200).json({
-      success: true,
-      source: 'mock-ocr-fallback',
-      data: {
-        title: 'Scanned Receipt',
-        amount: 250,
-        type: 'expense',
-        category: 'Shopping',
-        date: new Date().toISOString().split('T')[0]
-      }
+    return res.status(503).json({
+      success: false,
+      message: 'Receipt scanning is not configured on this server. Please add the transaction manually.'
     });
   } catch (error) {
     console.error('Receipt Scan Error:', error);
-    res.status(500).json({ success: false, message: 'Failed to scan receipt', error: error.message });
+    res.status(500).json({ success: false, message: 'Failed to scan receipt' });
   }
 };
 module.exports = {

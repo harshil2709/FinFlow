@@ -1,6 +1,10 @@
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { getIsConnected } = require('../config/db');
+
+const NO_DATABASE = 'Sign-in is unavailable because the database is not connected.';
+const allText = (...values) => values.every((v) => typeof v === 'string' && v.length > 0 && v.length <= 200);
 const { JWT_SECRET } = require('../middleware/authMiddleware');
 
 // Helper to generate JWT Token
@@ -17,7 +21,11 @@ exports.registerUser = async (req, res) => {
   try {
     const { name, email, password } = req.body;
 
-    if (!name || !email || !password) {
+    if (!getIsConnected()) {
+      return res.status(503).json({ success: false, error: NO_DATABASE });
+    }
+
+    if (!allText(name, email, password)) {
       return res.status(400).json({ success: false, error: 'Please provide all required fields' });
     }
 
@@ -55,7 +63,13 @@ exports.registerUser = async (req, res) => {
     });
   } catch (error) {
     console.error('Registration Error:', error);
-    res.status(500).json({ success: false, error: error.message || 'Server Registration Error' });
+    if (error.code === 11000) {
+      return res.status(400).json({ success: false, error: 'User with this email already exists' });
+    }
+    if (error.name === 'ValidationError') {
+      return res.status(400).json({ success: false, error: Object.values(error.errors)[0].message });
+    }
+    res.status(500).json({ success: false, error: 'Server Registration Error' });
   }
 };
 
@@ -64,7 +78,11 @@ exports.loginUser = async (req, res) => {
   try {
     const { email, password } = req.body;
 
-    if (!email || !password) {
+    if (!getIsConnected()) {
+      return res.status(503).json({ success: false, error: NO_DATABASE });
+    }
+
+    if (!allText(email, password)) {
       return res.status(400).json({ success: false, error: 'Please enter both email and password' });
     }
 
@@ -93,7 +111,7 @@ exports.loginUser = async (req, res) => {
     });
   } catch (error) {
     console.error('Login Error:', error);
-    res.status(500).json({ success: false, error: error.message || 'Server Login Error' });
+    res.status(500).json({ success: false, error: 'Server Login Error' });
   }
 };
 
